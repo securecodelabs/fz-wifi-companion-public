@@ -1,0 +1,272 @@
+#include "menu.h"
+#include "menu_status.h"
+#include "auto_view.h"
+#include "traffic_view.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static unsigned checks;
+#define CHECK(x) do { ++checks; if(!(x)) { fprintf(stderr, "%d: %s\n", __LINE__, #x); exit(1); } } while(0)
+static FwDiscovery d;
+static void init(void) {
+    memset(&d, 0, sizeof(d));
+    d.aps_valid = d.target_valid = d.clients_valid = true;
+    d.ap_count = d.client_count = 3;
+    strcpy(d.selected.mac, "02:00:00:00:00:01");
+    strcpy(d.selected.ssid, "Test AP");
+    for(unsigned i = 0; i < 3; ++i) {
+        d.aps[i] = d.selected;
+        snprintf(d.clients[i].mac, sizeof(d.clients[i].mac), "02:00:00:00:00:%02u", i + 2);
+    }
+}
+static FwMenu menu(FwMenuPage page) {
+    FwMenu m = {.page = page, .traffic_deauth = true, .operation = FwMenuActive};
+    strcpy(m.traffic_client, d.clients[0].mac);
+    strcpy(m.detail_client, d.clients[0].mac);
+    strcpy(m.detail_bssid, d.selected.mac);
+    return m;
+}
+static void labels(FwMenu* m, const char* left, const char* center, const char* right) {
+    FwMenuView v;
+    fw_menu_view(m, &d, 0, &v);
+    CHECK(!strcmp(v.left, left)); CHECK(!strcmp(v.center, center)); CHECK(!strcmp(v.right, right));
+}
+static void all_pages(void) {
+    const struct { FwMenuPage page; const char *left, *center, *right; } cases[] = {
+        {FwMenuHome, "", "Open", ""}, {FwMenuScanSetup, "Back", "Start", ""},
+        {FwMenuAps, "Batch", "Details", "Scan"}, {FwMenuAp, "", "Select", "Auto"},
+        {FwMenuSelected, "", "Watch clients", "Auto"},
+        {FwMenuWatchClients, "Back", "Watch clients", ""},
+        {FwMenuClients, "", "View", "Watch clients"},
+        {FwMenuClient, "", "Capture + deauth", ""},
+        {FwMenuTraffic, "Back", "Change", ""},
+        {FwMenuTrafficClients, "", "View", "Watch clients"},
+        {FwMenuTrafficConfirm, "Back", "Start", ""},
+        {FwMenuAutoConfirm, "Back", "Start", ""},
+        {FwMenuTrafficRun, "Stop", "", ""}, {FwMenuAutoRun, "Stop", "", ""},
+        {FwMenuBatchSelect, "", "Toggle", ""},
+        {FwMenuBatchReview, "Back", "", ""}, {FwMenuBatchRun, "Stop", "", ""},
+        {FwMenuBatchResults, "", "", ""}, {FwMenuBatchDetail, "", "", ""},
+        {FwMenuAbout, "Back", "", "Details"},
+        {FwMenuStatus, "Stop", "", ""}, {FwMenuBusy, "Cancel", "", ""},
+        {FwMenuMessage, "", "OK", ""}, {FwMenuStartupError, "", "Exit", ""},
+        {FwMenuExiting, "", "", ""}
+    };
+    init();
+    CHECK(sizeof(cases) / sizeof(cases[0]) == FwMenuExiting + 1);
+    for(unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        FwMenu m = menu(cases[i].page);
+        labels(&m, cases[i].left, cases[i].center, cases[i].right);
+        const char* text[] = {cases[i].left, cases[i].center, cases[i].right};
+        const FwMenuKey keys[] = {FwKeyLeft, FwKeyOk, FwKeyRight};
+        for(unsigned k = 0; k < 3; ++k) if(!text[k][0]) {
+            FwMenu before = m;
+            CHECK(fw_menu_key(&m, &d, keys[k]) == FwMenuNone);
+            CHECK(!memcmp(&m, &before, sizeof(m))); /* No hidden actions. */
+        }
+    }
+}
+static void recovery(void) {
+    init();
+    FwMenu m = menu(FwMenuAps);
+    d.ap_count = 0; labels(&m, "", "Scan", "");
+    CHECK(fw_menu_key(&m, &d, FwKeyRight) == FwMenuNone && m.page == FwMenuAps);
+    CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone && m.page == FwMenuScanSetup);
+    CHECK(fw_menu_key(&m, &d, FwKeyLeft) == FwMenuNone && m.page == FwMenuAps);
+    for(unsigned picker = 0; picker < 2; ++picker) {
+        init(); m = menu(picker ? FwMenuTrafficClients : FwMenuClients);
+        d.client_count = 0; labels(&m, "", "Watch clients", "");
+        CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuWatch);
+        d.target_valid = false; labels(&m, "", "Scan APs", "");
+        FwMenuPage parent = m.page;
+        CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone && m.page == FwMenuScanSetup);
+        CHECK(fw_menu_key(&m, &d, FwKeyBack) == FwMenuNone && m.page == parent);
+    }
+    init(); m = menu(FwMenuTrafficConfirm);
+    d.clients_valid = false; labels(&m, "Back", "Choose client", "");
+    CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone && m.page == FwMenuTrafficClients);
+    m.page = FwMenuTrafficConfirm; d.target_valid = false;
+    labels(&m, "Back", "Scan APs", "");
+    CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone && m.page == FwMenuScanSetup);
+    init(); m = menu(FwMenuClient); strcpy(d.clients[0].mac, "02:00:00:00:00:99");
+    labels(&m, "", "", "");
+    CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone && m.page == FwMenuClient);
+    init(); m = menu(FwMenuTraffic); m.traffic_option = 2;
+    labels(&m, "Back", "Choose client", "");
+    m.traffic_deauth = false; labels(&m, "Back", "", "");
+    CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone && m.page == FwMenuTraffic);
+    m.traffic_option = 3; d.target_valid = false; labels(&m, "Back", "Scan APs", "");
+    d.target_valid = true; m.traffic_deauth = true; m.traffic_client[0] = 0;
+    labels(&m, "Back", "Choose client", "");
+    strcpy(m.traffic_client, d.clients[0].mac); labels(&m, "Back", "Review", "");
+    m.traffic_option = 1; unsigned duration = m.duration;
+    CHECK(fw_menu_key(&m, &d, FwKeyRight) == FwMenuNone && m.duration == duration);
+    CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone && m.duration != duration);
+}
+static void return_paths(void) {
+    const FwMenuKey dismiss[] = {FwKeyOk, FwKeyBack};
+    for(unsigned picker = 0; picker < 2; ++picker) for(unsigned k = 0; k < 2; ++k) {
+        init(); FwMenuPage list = picker ? FwMenuTrafficClients : FwMenuClients;
+        FwMenu m = menu(list); m.client = 2; m.duration = 2;
+        CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone && m.page == FwMenuClient);
+        CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone && m.page == FwMenuTrafficConfirm);
+        CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuTrafficStart);
+        m.page = FwMenuTrafficRun; m.operation = FwMenuComplete;
+        CHECK(fw_menu_key(&m, &d, dismiss[k]) == FwMenuNone && m.page == FwMenuTrafficConfirm);
+        CHECK(m.client == 2 && m.duration == 2);
+        CHECK(fw_menu_key(&m, &d, FwKeyBack) == FwMenuNone && m.page == FwMenuClient);
+        CHECK(fw_menu_key(&m, &d, FwKeyBack) == FwMenuNone && m.page == list && m.client == 2);
+        CHECK(fw_menu_key(&m, &d, FwKeyRight) == FwMenuWatch);
+        fw_menu_started(&m); d.result = FwDiscoverClientResult; fw_menu_result(&m, &d);
+        CHECK(m.page == list); /* Refresh keeps the picker, not the ordinary list. */
+    }
+    for(unsigned parent = 0; parent < 3; ++parent) {
+        init(); FwMenu m = menu(parent == 0 ? FwMenuHome : parent == 1 ? FwMenuSelected : FwMenuAp);
+        m.home = 8; m.ap = 2; FwMenuPage caller = m.page;
+        FwMenuAction action = fw_menu_key(&m, &d, parent == 0 ? FwKeyOk : FwKeyRight);
+        if(parent == 2) {
+            CHECK(action == FwMenuSelect); fw_menu_started(&m);
+            d.result = FwDiscoverTargetResult; fw_menu_result(&m, &d);
+        } else CHECK(action == FwMenuNone);
+        CHECK(m.page == FwMenuAutoConfirm && m.confirm_parent == caller);
+        CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuAutoStart);
+        m.page = FwMenuAutoRun; m.operation = FwMenuComplete;
+        CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone && m.page == FwMenuAutoConfirm);
+        CHECK(fw_menu_key(&m, &d, FwKeyLeft) == FwMenuNone && m.page == caller && m.ap == 2);
+    }
+    init(); FwMenu m = menu(FwMenuAp); m.ap = 2;
+    CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuSelect); fw_menu_started(&m);
+    d.result = FwDiscoverTargetResult; fw_menu_result(&m, &d);
+    CHECK(m.page == FwMenuSelected);
+    CHECK(fw_menu_key(&m, &d, FwKeyBack) == FwMenuNone && m.page == FwMenuAp && m.ap == 2);
+    m.page = FwMenuHome; m.home = 2;
+    CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone && m.page == FwMenuSelected);
+    CHECK(fw_menu_key(&m, &d, FwKeyBack) == FwMenuNone && m.page == FwMenuHome);
+}
+static void runtime(void) {
+    init();
+    for(unsigned automatic = 0; automatic < 2; ++automatic) {
+        FwMenu m = menu(automatic ? FwMenuAutoRun : FwMenuTrafficRun);
+        FwMenuAction stop = automatic ? FwMenuAutoStop : FwMenuTrafficStop;
+        labels(&m, "Stop", "", "");
+        CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone && m.operation == FwMenuActive);
+        CHECK(fw_menu_key(&m, &d, FwKeyLeft) == stop && m.operation == FwMenuStopping);
+        labels(&m, "", "", "");
+        for(FwMenuKey key = FwKeyUp; key <= FwKeyLeft; ++key)
+            CHECK(fw_menu_key(&m, &d, key) == FwMenuNone);
+        m.operation = FwMenuActive; CHECK(fw_menu_key(&m, &d, FwKeyBack) == stop);
+        m.operation = FwMenuComplete; labels(&m, "", "Done", "");
+        CHECK(fw_menu_key(&m, &d, FwKeyLeft) == FwMenuNone);
+    }
+    FwTraffic t = {.phase = FwTrafficRunning}; FwMenuView v;
+    CHECK(fw_traffic_menu_operation(&t) == FwMenuActive);
+    for(unsigned flag = 0; flag < 3; ++flag) {
+        t.cancelled = flag == 0; t.failed = flag == 1; t.finishing = flag == 2;
+        CHECK(fw_traffic_menu_operation(&t) == FwMenuStopping);
+        fw_traffic_view(&t, "test.pcap", 0, &v);
+        CHECK(!v.left[0] && !v.center[0] && !v.right[0] && strstr(v.lines[3], "saving"));
+    }
+    t = (FwTraffic){.phase = FwTrafficCooldown};
+    CHECK(fw_traffic_menu_operation(&t) == FwMenuActive);
+    FwAuto a = {.discovery = &d, .traffic = &t};
+    for(FwAutoPhase phase = FwAutoIdle; phase <= FwAutoError; ++phase) {
+        a.phase = phase; d.phase = FwDiscoverWatching;
+        fw_auto_view(&a, 0, &v);
+        if(phase >= FwAutoWatch && phase <= FwAutoCapture)
+            CHECK(!strcmp(v.left, "Stop") && !v.center[0]);
+        else if(phase == FwAutoStopping || phase == FwAutoIdle)
+            CHECK(!v.left[0] && !v.center[0]);
+        else CHECK(!v.left[0] && !strcmp(v.center, "Done"));
+    }
+    a.phase = FwAutoWatch; d.phase = FwDiscoverCancel; fw_auto_view(&a, 0, &v);
+    CHECK(!v.left[0] && !v.center[0]);
+    a.phase = FwAutoCapture; t.phase = FwTrafficRunning; t.finishing = true;
+    fw_auto_view(&a, 0, &v); CHECK(!v.left[0] && !v.center[0]);
+    d.phase = FwDiscoverIdle;
+    FwMenu m = menu(FwMenuStartupError);
+    CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuExit);
+    CHECK(fw_menu_key(&m, &d, FwKeyBack) == FwMenuExit);
+    m.page = FwMenuExiting;
+    for(FwMenuKey key = FwKeyUp; key <= FwKeyLeft; ++key)
+        CHECK(fw_menu_key(&m, &d, key) == FwMenuNone);
+}
+static void terminal_status(void) {
+    FwMenuActivity s = {0}; FwRecorder r = {0};
+    CHECK(fw_menu_status_operation(&s, &r, 0) == FwMenuIdle);
+    fw_menu_status_line(&s, "OK clients started seconds=30", UINT32_MAX - 1000);
+    CHECK(fw_menu_status_operation(&s, &r, 0) == FwMenuActive);
+    fw_menu_status_line(&s, "CAPTURE id=1 active=0", 0); /* Unrelated stale capture. */
+    CHECK(fw_menu_status_operation(&s, &r, 100) == FwMenuActive);
+    fw_menu_status_stop(&s);
+    CHECK(fw_menu_status_operation(&s, &r, 101) == FwMenuStopping);
+    fw_menu_status_line(&s, "OK stop requested", 102);
+    CHECK(fw_menu_status_operation(&s, &r, 102) == FwMenuIdle);
+    fw_menu_status_line(&s, "OK clients started seconds=30", 1000);
+    CHECK(fw_menu_status_operation(&s, &r, 30999) == FwMenuActive);
+    CHECK(fw_menu_status_operation(&s, &r, 31000) == FwMenuIdle);
+    const char* starts[] = {"OK scan started", "OK clients started seconds=30",
+                           "OK capture id=3 seconds=60 epoch=0"};
+    const char* ends[] = {"SCAN done count=1 total=1", "CLIENTS active=0 count=1", "CAPTURE id=3 active=0"};
+    for(unsigned i = 0; i < 3; ++i) {
+        fw_menu_status_line(&s, starts[i], 0);
+        CHECK(fw_menu_status_operation(&s, &r, 1) == FwMenuActive);
+        fw_menu_status_line(&s, ends[i], 2);
+        CHECK(fw_menu_status_operation(&s, &r, 2) == FwMenuIdle);
+    }
+    fw_menu_status_line(&s, "STATUS radio=capturing aps=1", 0);
+    CHECK(fw_menu_status_operation(&s, &r, 0) == FwMenuActive);
+    fw_menu_status_line(&s, "STATUS radio=draining aps=1", 1);
+    CHECK(fw_menu_status_operation(&s, &r, 1) == FwMenuIdle);
+    fw_menu_status_line(&s, "STATUS radio=discovering aps=1", 2);
+    fw_menu_status_line(&s, "ready: show reset", 3);
+    CHECK(fw_menu_status_operation(&s, &r, 3) == FwMenuIdle);
+    r.phase = FwRead; r.possible_start = true;
+    CHECK(fw_menu_status_operation(&s, &r, 4) == FwMenuActive);
+    fw_recorder_stop(&r, false);
+    r.stop_requested = false; /* The protocol consumes its request while draining. */
+    CHECK(fw_menu_status_operation(&s, &r, 5) == FwMenuStopping);
+    r.phase = FwDone;
+    CHECK(fw_menu_status_operation(&s, &r, 6) == FwMenuIdle);
+    CHECK(fw_recorder_start(&r, 60, 0, 7));
+    CHECK(fw_menu_status_operation(&s, &r, 7) == FwMenuActive);
+    init(); FwMenu m = menu(FwMenuStatus); m.operation = FwMenuIdle;
+    labels(&m, "", "", ""); CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone);
+    m.operation = FwMenuActive; labels(&m, "Stop", "", "");
+    CHECK(fw_menu_key(&m, &d, FwKeyLeft) == FwMenuStop);
+    CHECK(fw_menu_key(&m, &d, FwKeyLeft) == FwMenuNone);
+    CHECK(fw_menu_key(&m, &d, FwKeyBack) == FwMenuNone && m.page == FwMenuHome);
+}
+static void about(void) {
+    memset(&d, 0, sizeof(d)); FwDiscovery before = d;
+    FwMenu m = {0}; FwMenuView v;
+    for(unsigned i = 0; i < 14; ++i) CHECK(fw_menu_key(&m, &d, FwKeyDown) == FwMenuNone);
+    fw_menu_view(&m, &d, 0, &v);
+    CHECK(m.home == 9 && v.scroll_total == 10 && !strcmp(v.lines[3], "About"));
+    CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone && m.page == FwMenuAbout);
+    labels(&m, "Back", "", "Details");
+    for(unsigned i = 0; i < 8; ++i) {
+        fw_menu_view(&m, &d, i * 500, &v); CHECK(v.about_visible && v.about_frame == i % 4);
+    }
+    for(unsigned round = 0; round < 2; ++round) {
+        for(unsigned page = 1; page < 5; ++page) {
+            CHECK(fw_menu_key(&m, &d, FwKeyRight) == (page == 1 ? FwMenuBoardInfo : FwMenuNone));
+            CHECK(m.about_page == page);
+            fw_menu_view(&m, &d, UINT32_MAX, &v); CHECK(!v.about_visible);
+            labels(&m, "Back", page <= 2 ? "Refresh" : "", page == 4 ? "Artwork" : "Next");
+            CHECK(fw_menu_key(&m, &d, FwKeyOk) == (page <= 2 ? FwMenuBoardInfo : FwMenuNone));
+        }
+        CHECK(fw_menu_key(&m, &d, FwKeyRight) == FwMenuNone && !m.about_page);
+    }
+    for(unsigned page = 0; page < 5; ++page) for(unsigned key = 0; key < 2; ++key) {
+        m.page = FwMenuAbout; m.about_page = (uint8_t)page;
+        CHECK(fw_menu_key(&m, &d, key ? FwKeyBack : FwKeyLeft) == FwMenuNone && m.page == FwMenuHome);
+        CHECK(fw_menu_key(&m, &d, FwKeyOk) == FwMenuNone && !m.about_page);
+    }
+    CHECK(!memcmp(&before, &d, sizeof(d)));
+}
+int main(void) {
+    about(); all_pages(); recovery(); return_paths(); runtime(); terminal_status();
+    printf("Menu actions: %u assertions passed\n", checks);
+    return 0;
+}
